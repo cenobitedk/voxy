@@ -132,6 +132,7 @@ public class VoxyUniforms {
         private final Supplier<Matrix4fc> parent;
         private Matrix4f previous;
         private Matrix4f current;
+        private int frame = Integer.MIN_VALUE;
 
         PreviousMat(Supplier<Matrix4fc> parent) {
             this.parent = parent;
@@ -140,17 +141,28 @@ public class VoxyUniforms {
 
         public Matrix4fc get() {
             Matrix4f live = new Matrix4f(this.parent.get());
-            //The LOD pass refreshes vx uniforms after Iris has already cached them this frame.
-            //Advance only when the matrix changed so the previous-frame value stays intact.
-            if (this.current == null) {
+            int frame = currentFrame();
+            //Iris caches these at the start of the frame, and the LOD pass reads them again.
+            //Advance once per Voxy frame so a second read still returns last frame's matrix.
+            if (frame != this.frame) {
+                if (this.current != null) {
+                    this.previous = this.current;
+                }
                 this.current = live;
-                return this.previous;
-            }
-            if (!this.current.equals(live)) {
-                this.previous = this.current;
+                this.frame = frame;
+            } else {
                 this.current = live;
             }
             return this.previous;
+        }
+
+        private static int currentFrame() {
+            var vrs = IVoxyRenderSystemHolder.getNullable();
+            if (vrs == null) {
+                return Integer.MIN_VALUE;
+            }
+            var view = vrs.getViewport();
+            return view == null ? Integer.MIN_VALUE : view.frameId;
         }
     }
 }
