@@ -61,8 +61,9 @@ public class IrisVoxyRenderPipelineData {
     public final boolean deferTranslucency;
     public final boolean skipShaderDepthHackFix;
     public final boolean useDynamicFarPlane;
+    private final List<CachedUniform> viewportUniforms;
 
-    private IrisVoxyRenderPipelineData(IrisShaderPatch patch, IntSupplier[] opaqueDrawTargets, IntSupplier[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet) {
+    private IrisVoxyRenderPipelineData(IrisShaderPatch patch, IntSupplier[] opaqueDrawTargets, IntSupplier[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet, List<CachedUniform> viewportUniforms) {
         this.opaqueDrawTargets = opaqueDrawTargets;
         this.translucentDrawTargets = translucentDrawTargets;
         this.opaquePatch = patch.getPatchOpaqueSource();
@@ -78,6 +79,15 @@ public class IrisVoxyRenderPipelineData {
         this.deferTranslucency = patch.deferedTranslucentRendering();
         this.skipShaderDepthHackFix = patch.skipShaderDepthHackFix();
         this.useDynamicFarPlane = patch.useDynamicFarPlane();
+        this.viewportUniforms = viewportUniforms;
+    }
+
+    //Iris caches frame uniforms at beginLevelRendering. vx matrices follow the viewport Voxy
+    //actually draws with, so refresh just those before the LOD pass writes its uniform buffer.
+    public void refreshUniforms() {
+        for (var uniform : this.viewportUniforms) {
+            uniform.update();
+        }
     }
 
     public SSBOSet getSsboSet() {
@@ -116,7 +126,13 @@ public class IrisVoxyRenderPipelineData {
 
 
         //TODO: need to transform the string patch with the uniform decleration aswell as sampler declerations
-        return new IrisVoxyRenderPipelineData(patch, opaqueDrawTargets, translucentDrawTargets, uniforms, patch.createBlendSetup(), imageSet, ssboSet);
+        List<CachedUniform> viewportUniforms = new ArrayList<>();
+        for (var uniform : cu.frameUniforms()) {
+            if (uniform.getName().startsWith("vx")) {
+                viewportUniforms.add(uniform);
+            }
+        }
+        return new IrisVoxyRenderPipelineData(patch, opaqueDrawTargets, translucentDrawTargets, uniforms, patch.createBlendSetup(), imageSet, ssboSet, viewportUniforms);
     }
 
     //Iris 1.12 recreates the target textures on resize, so the GL ids have to be resolved when used

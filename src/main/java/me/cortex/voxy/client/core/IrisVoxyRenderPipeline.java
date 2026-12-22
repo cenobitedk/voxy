@@ -128,6 +128,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         this.bindDrawTargets();
         if (this.shaderUniforms != null) {
             //Update the uniforms
+            this.data.refreshUniforms();
             long ptr = UploadStream.INSTANCE.uploadTo(this.shaderUniforms);
             this.data.getUniforms().updater().accept(ptr);
             UploadStream.INSTANCE.commit();
