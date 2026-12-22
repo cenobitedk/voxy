@@ -34,6 +34,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     public final DepthFramebuffer fbTranslucent = new DepthFramebuffer(this.fb.getFormat());
 
     private final FullscreenBlit shaderDepthHackFixTransformBlit;
+    private final FullscreenBlit shaderPackDepthBlit;
+    private final DepthFramebuffer shaderPackDepth = new DepthFramebuffer(this.fb.getFormat());
 
     private final GlBuffer shaderUniforms;
 
@@ -63,6 +65,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
 
         this.depthBlit = new FullscreenBlit(properties, "voxy:post/blit_texture_depth_cutout.frag");
+        //vxProj is handed to the pack with reverse-Z undone, so the depth textures have to match.
+        this.shaderPackDepthBlit = properties.isReverseZ()
+                ? new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/reverse_depth.frag")
+                : null;
     }
 
     @Override
@@ -114,6 +120,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         if (this.shaderDepthHackFixTransformBlit != null) {
             this.shaderDepthHackFixTransformBlit.delete();
         }
+        if (this.shaderPackDepthBlit != null) {
+            this.shaderPackDepthBlit.delete();
+        }
+        this.shaderPackDepth.free();
 
         if (this.shaderUniforms != null) {
             this.shaderUniforms.free();
@@ -205,6 +215,37 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             glDisable(GL_STENCIL_TEST);
             glDisable(GL_DEPTH_TEST);
         }
+
+        //Packs sample these after Voxy finishes. Leave the reverse-Z buffers alone until then,
+        //because the vanilla depth blit above still expects the rendered convention.
+        this.emitShaderPackDepth(this.fb);
+        this.emitShaderPackDepth(this.fbTranslucent);
+    }
+
+    private void emitShaderPackDepth(DepthFramebuffer source) {
+        if (this.shaderPackDepthBlit == null) {
+            return;
+        }
+        var depth = source.getDepthTex();
+        this.shaderPackDepth.resize(depth.getWidth(), depth.getHeight());
+
+        this.shaderPackDepth.bind();
+        glViewport(0, 0, depth.getWidth(), depth.getHeight());
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
+        glDepthMask(true);
+        glColorMask(false, false, false, false);
+        this.shaderPackDepthBlit.bind();
+        glBindTextureUnit(0, depth.id);
+        glBindSampler(0, 0);
+        this.shaderPackDepthBlit.blit();
+
+        glCopyImageSubData(this.shaderPackDepth.getDepthTex().id, GL_TEXTURE_2D, 0, 0, 0, 0,
+                depth.id, GL_TEXTURE_2D, 0, 0, 0, 0, depth.getWidth(), depth.getHeight(), 1);
+        glColorMask(true, true, true, true);
+        glDepthMask(true);
     }
 
 
