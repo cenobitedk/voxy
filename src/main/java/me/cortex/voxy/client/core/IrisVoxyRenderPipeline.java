@@ -17,6 +17,7 @@ import org.lwjgl.opengl.GL30;
 
 import java.util.List;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 import static org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT;
 import static org.lwjgl.opengl.GL30C.*;
@@ -33,6 +34,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     public final DepthFramebuffer fbTranslucent = new DepthFramebuffer(this.fb.getFormat());
 
     private final FullscreenBlit shaderDepthHackFixTransformBlit;
+    private final FullscreenBlit shaderPackDepthBlit;
+    private final DepthFramebuffer shaderPackDepth = new DepthFramebuffer(this.fb.getFormat());
 
     private final GlBuffer shaderUniforms;
 
@@ -45,24 +48,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         this.data.thePipeline = this;
 
         //Bind the drawbuffers
-        var oDT = this.data.opaqueDrawTargets;
-        int[] binding = new int[oDT.length];
-        for (int i = 0; i < oDT.length; i++) {
-            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
-            glNamedFramebufferTexture(this.fb.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0+i, oDT[i], 0);
-        }
-        glNamedFramebufferDrawBuffers(this.fb.framebuffer.id, binding);
-
-        var tDT = this.data.translucentDrawTargets;
-        binding = new int[tDT.length];
-        for (int i = 0; i < tDT.length; i++) {
-            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
-            glNamedFramebufferTexture(this.fbTranslucent.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0+i, tDT[i], 0);
-        }
-        glNamedFramebufferDrawBuffers(this.fbTranslucent.framebuffer.id, binding);
-
-        this.fb.framebuffer.verify();
-        this.fbTranslucent.framebuffer.verify();
+        this.boundOpaqueTargets = new int[this.data.opaqueDrawTargets.length];
+        this.boundTranslucentTargets = new int[this.data.translucentDrawTargets.length];
+        this.bindDrawTargets();
 
         if (data.getUniforms() != null) {
             this.shaderUniforms = new GlBuffer(data.getUniforms().size());
@@ -77,11 +65,46 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
 
         this.depthBlit = new FullscreenBlit(properties, "voxy:post/blit_texture_depth_cutout.frag");
+        //vxProj is handed to the pack with reverse-Z undone, so the depth textures have to match.
+        this.shaderPackDepthBlit = properties.isReverseZ()
+                ? new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/reverse_depth.frag")
+                : null;
     }
 
     @Override
     public void setupExtraModelBakeryData(ModelBakerySubsystem modelService) {
         modelService.factory.setCustomBlockStateMapping(WorldRenderingSettings.INSTANCE.getBlockStateIds());
+    }
+
+    private final int[] boundOpaqueTargets;
+    private final int[] boundTranslucentTargets;
+
+    //Iris recreates its render targets on resize, (re)attach them whenever the texture ids change
+    private void bindDrawTargets() {
+        boolean changed = attachTargets(this.fb.framebuffer.id, this.data.opaqueDrawTargets, this.boundOpaqueTargets);
+        changed |= attachTargets(this.fbTranslucent.framebuffer.id, this.data.translucentDrawTargets, this.boundTranslucentTargets);
+        if (changed) {
+            this.fb.framebuffer.verify();
+            this.fbTranslucent.framebuffer.verify();
+        }
+    }
+
+    private static boolean attachTargets(int framebuffer, IntSupplier[] targets, int[] bound) {
+        boolean changed = false;
+        int[] binding = new int[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
+            int id = targets[i].getAsInt();
+            if (id != bound[i] || bound[i] == 0) {
+                glNamedFramebufferTexture(framebuffer, GL30.GL_COLOR_ATTACHMENT0+i, id, 0);
+                bound[i] = id;
+                changed = true;
+            }
+        }
+        if (changed) {
+            glNamedFramebufferDrawBuffers(framebuffer, binding);
+        }
+        return changed;
     }
 
     @Override
@@ -97,6 +120,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         if (this.shaderDepthHackFixTransformBlit != null) {
             this.shaderDepthHackFixTransformBlit.delete();
         }
+        if (this.shaderPackDepthBlit != null) {
+            this.shaderPackDepthBlit.delete();
+        }
+        this.shaderPackDepth.free();
 
         if (this.shaderUniforms != null) {
             this.shaderUniforms.free();
@@ -108,8 +135,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void preSetup(Viewport<?> viewport) {
         super.preSetup(viewport);
+        this.bindDrawTargets();
         if (this.shaderUniforms != null) {
             //Update the uniforms
+            this.data.refreshUniforms();
             long ptr = UploadStream.INSTANCE.uploadTo(this.shaderUniforms);
             this.data.getUniforms().updater().accept(ptr);
             UploadStream.INSTANCE.commit();
@@ -186,6 +215,37 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             glDisable(GL_STENCIL_TEST);
             glDisable(GL_DEPTH_TEST);
         }
+
+        //Packs sample these after Voxy finishes. Leave the reverse-Z buffers alone until then,
+        //because the vanilla depth blit above still expects the rendered convention.
+        this.emitShaderPackDepth(this.fb);
+        this.emitShaderPackDepth(this.fbTranslucent);
+    }
+
+    private void emitShaderPackDepth(DepthFramebuffer source) {
+        if (this.shaderPackDepthBlit == null) {
+            return;
+        }
+        var depth = source.getDepthTex();
+        this.shaderPackDepth.resize(depth.getWidth(), depth.getHeight());
+
+        this.shaderPackDepth.bind();
+        glViewport(0, 0, depth.getWidth(), depth.getHeight());
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
+        glDepthMask(true);
+        glColorMask(false, false, false, false);
+        this.shaderPackDepthBlit.bind();
+        glBindTextureUnit(0, depth.id);
+        glBindSampler(0, 0);
+        this.shaderPackDepthBlit.blit();
+
+        glCopyImageSubData(this.shaderPackDepth.getDepthTex().id, GL_TEXTURE_2D, 0, 0, 0, 0,
+                depth.id, GL_TEXTURE_2D, 0, 0, 0, 0, depth.getWidth(), depth.getHeight(), 1);
+        glColorMask(true, true, true, true);
+        glDepthMask(true);
     }
 
 
